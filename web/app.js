@@ -11,6 +11,7 @@
     search: '',
     category: 'all',
     orientation: 'all',
+    status: 'all',
     sort: 'newest',
     page: 1,
     limit: 48,
@@ -36,6 +37,7 @@
     btnClearSearch: document.getElementById('btn-clear-search'),
     selectCategory: document.getElementById('select-category'),
     selectOrientation: document.getElementById('select-orientation'),
+    selectStatus: document.getElementById('select-status'),
     selectSort: document.getElementById('select-sort'),
     selectPageSize: document.getElementById('select-page-size'),
     categoryChipsBar: document.getElementById('category-chips-bar'),
@@ -72,6 +74,7 @@
     modalPreview: document.getElementById('modal-preview'),
     btnClosePreview: document.getElementById('btn-close-preview'),
     lbImage: document.getElementById('lb-image'),
+    lbMissing: document.getElementById('lb-missing'),
     lbLoader: document.getElementById('lb-loader'),
     lbTitle: document.getElementById('lb-title'),
     lbFilename: document.getElementById('lb-filename'),
@@ -202,6 +205,12 @@
       loadWallpapers();
     });
 
+    el.selectStatus.addEventListener('change', (e) => {
+      state.status = e.target.value;
+      state.page = 1;
+      loadWallpapers();
+    });
+
     el.selectSort.addEventListener('change', (e) => {
       state.sort = e.target.value;
       state.page = 1;
@@ -275,6 +284,20 @@
       el.statMain.textContent = stats.total_main_formatted;
       el.statCache.textContent = stats.total_cache_formatted;
 
+      // Update Status Filter Option Counts
+      const statusCounts = {
+        all: `All Statuses (${stats.total_index})`,
+        synced: `Synced (${stats.synced_count ?? 0})`,
+        missing_any: `Missing Any File (${stats.missing_any_count ?? 0})`,
+        missing_main: `Missing Main (${stats.missing_main_count ?? 0})`,
+        missing_cache: `Missing Cache (${stats.missing_cache_count ?? 0})`
+      };
+      Array.from(el.selectStatus.options).forEach(opt => {
+        if (statusCounts[opt.value]) {
+          opt.textContent = statusCounts[opt.value];
+        }
+      });
+
       // Populate Category Dropdown
       const currentCat = el.selectCategory.value;
       el.selectCategory.innerHTML = `<option value="all">All Categories</option>`;
@@ -336,6 +359,7 @@
         search: state.search,
         category: state.category,
         orientation: state.orientation,
+        status: state.status === 'all' ? '' : state.status,
         sort: state.sort,
         page: state.page,
         limit: state.limit
@@ -400,11 +424,17 @@
         openDeleteModal([item]);
       });
 
-      // 3. Thumbnail (Loaded from cache/ with fallback to main/)
+      // 3. Thumbnail (Loaded from cache/ with fallback to main/ only if present on disk)
       const imgWrap = document.createElement('div');
       imgWrap.className = 'card-img-wrap';
 
-      const hasValidCache = item.file_cache_name && item.cache_exists;
+      const setMissingFallback = () => {
+        imgWrap.innerHTML = `<div class="thumb-fallback">⚠️ Image Missing</div>`;
+      };
+
+      const hasValidCache = Boolean(item.file_cache_name && item.cache_exists);
+      const hasValidMain = Boolean(item.file_main_name && item.main_exists);
+
       if (hasValidCache) {
         const img = document.createElement('img');
         img.className = 'card-thumb';
@@ -412,22 +442,38 @@
         img.src = `/cache/${encodeURIComponent(item.file_cache_name)}`;
         img.alt = item.file_name;
         img.onerror = () => {
-          if (item.file_main_name) {
+          if (hasValidMain && !img.dataset.triedMain) {
+            img.dataset.triedMain = '1';
             img.src = `/main/${encodeURIComponent(item.file_main_name)}`;
           } else {
-            imgWrap.innerHTML = `<div class="thumb-fallback">⚠️ Image Missing</div>`;
+            setMissingFallback();
           }
         };
         imgWrap.appendChild(img);
-      } else if (item.file_main_name) {
+      } else if (hasValidMain) {
         const img = document.createElement('img');
         img.className = 'card-thumb';
         img.loading = 'lazy';
         img.src = `/main/${encodeURIComponent(item.file_main_name)}`;
         img.alt = item.file_name;
+        img.onerror = setMissingFallback;
         imgWrap.appendChild(img);
       } else {
-        imgWrap.innerHTML = `<div class="thumb-fallback">⚠️ Image Missing</div>`;
+        setMissingFallback();
+      }
+
+      if (!hasValidMain || !hasValidCache) {
+        const statusBadge = document.createElement('span');
+        statusBadge.className = 'card-status-badge';
+        if (!hasValidMain && !hasValidCache) {
+          statusBadge.textContent = 'Missing Both';
+          statusBadge.classList.add('is-danger');
+        } else if (!hasValidMain) {
+          statusBadge.textContent = 'Missing Main';
+        } else {
+          statusBadge.textContent = 'Missing Cache';
+        }
+        imgWrap.appendChild(statusBadge);
       }
 
       // 4. Card Details
@@ -435,12 +481,13 @@
       details.className = 'card-details';
 
       const displayName = item.data?.suggested_filename || item.file_name || 'Untitled';
+      const sizeClass = item.main_exists ? 'card-size' : 'card-size is-missing';
       details.innerHTML = `
         <h4 class="card-title" title="${displayName}">${displayName}</h4>
         <div class="card-meta">
           <span class="badge-res">${item.resolution || 'HD'}</span>
           <span>${item.category || '#wall'}</span>
-          <span class="card-size">${item.main_size_formatted || ''}</span>
+          <span class="${sizeClass}">${item.main_size_formatted || ''}</span>
         </div>`;
 
       // Assemble
@@ -570,7 +617,7 @@
       if (item.file_cache_name && item.cache_exists) {
         el.delPreviewImg.src = `/cache/${encodeURIComponent(item.file_cache_name)}`;
         el.delPreviewImg.style.display = 'block';
-      } else if (item.file_main_name) {
+      } else if (item.file_main_name && item.main_exists) {
         el.delPreviewImg.src = `/main/${encodeURIComponent(item.file_main_name)}`;
         el.delPreviewImg.style.display = 'block';
       } else {
@@ -581,8 +628,12 @@
       const space = (item.main_size || 0) + (item.cache_size || 0);
       el.delPreviewSpace.textContent = `Reclaims: ~${formatBytes(space)}`;
 
-      el.delMainPath.textContent = item.file_main_name ? `main/${item.file_main_name}` : 'Not in main';
-      el.delCachePath.textContent = item.file_cache_name ? `cache/${item.file_cache_name}` : 'Not in cache';
+      el.delMainPath.textContent = item.file_main_name
+        ? `main/${item.file_main_name}${item.main_exists ? '' : ' (missing on disk)'}`
+        : 'Not in main';
+      el.delCachePath.textContent = item.file_cache_name
+        ? `cache/${item.file_cache_name}${item.cache_exists ? '' : ' (missing on disk)'}`
+        : 'Not in cache';
       el.btnConfirmText.textContent = 'Delete Wallpaper';
     } else {
       el.deleteTitle.textContent = `Delete ${count} Selected Wallpapers?`;
@@ -591,6 +642,9 @@
       const firstItem = items[0];
       if (firstItem.file_cache_name && firstItem.cache_exists) {
         el.delPreviewImg.src = `/cache/${encodeURIComponent(firstItem.file_cache_name)}`;
+        el.delPreviewImg.style.display = 'block';
+      } else if (firstItem.file_main_name && firstItem.main_exists) {
+        el.delPreviewImg.src = `/main/${encodeURIComponent(firstItem.file_main_name)}`;
         el.delPreviewImg.style.display = 'block';
       } else {
         el.delPreviewImg.style.display = 'none';
@@ -690,31 +744,50 @@
       el.lbTagsSection.style.display = 'none';
     }
 
-    // Open Original Link
-    if (item.file_main_name) {
+    // Open Original Link (only if main file exists on disk)
+    const hasValidMain = Boolean(item.file_main_name && item.main_exists);
+    const hasValidCache = Boolean(item.file_cache_name && item.cache_exists);
+
+    if (hasValidMain) {
       el.lbBtnOriginal.href = `/main/${encodeURIComponent(item.file_main_name)}`;
       el.lbBtnOriginal.style.display = 'inline-flex';
     } else {
       el.lbBtnOriginal.style.display = 'none';
     }
 
-    // Load Image
-    el.lbLoader.classList.remove('hidden');
-    el.lbImage.style.opacity = '0.2';
-
-    const targetUrl = item.file_main_name
+    // Load Image (prefer main if present on disk, otherwise fall back to cache)
+    const targetUrl = hasValidMain
       ? `/main/${encodeURIComponent(item.file_main_name)}`
-      : `/cache/${encodeURIComponent(item.file_cache_name)}`;
+      : (hasValidCache ? `/cache/${encodeURIComponent(item.file_cache_name)}` : '');
 
-    el.lbImage.onload = () => {
+    if (!targetUrl) {
       el.lbLoader.classList.add('hidden');
-      el.lbImage.style.opacity = '1';
-    };
-    el.lbImage.onerror = () => {
-      el.lbLoader.classList.add('hidden');
-      el.lbImage.style.opacity = '1';
-    };
-    el.lbImage.src = targetUrl;
+      el.lbImage.classList.add('hidden');
+      el.lbImage.removeAttribute('src');
+      el.lbMissing.classList.remove('hidden');
+    } else {
+      el.lbMissing.classList.add('hidden');
+      el.lbImage.classList.remove('hidden');
+      el.lbLoader.classList.remove('hidden');
+      el.lbImage.style.opacity = '0.2';
+
+      el.lbImage.onload = () => {
+        el.lbLoader.classList.add('hidden');
+        el.lbImage.style.opacity = '1';
+      };
+      el.lbImage.onerror = () => {
+        if (hasValidMain && hasValidCache && !el.lbImage.dataset.triedCache) {
+          el.lbImage.dataset.triedCache = '1';
+          el.lbImage.src = `/cache/${encodeURIComponent(item.file_cache_name)}`;
+          return;
+        }
+        el.lbLoader.classList.add('hidden');
+        el.lbImage.classList.add('hidden');
+        el.lbMissing.classList.remove('hidden');
+      };
+      delete el.lbImage.dataset.triedCache;
+      el.lbImage.src = targetUrl;
+    }
 
     el.modalPreview.classList.remove('hidden');
   }

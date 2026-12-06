@@ -90,6 +90,14 @@
             <option value="Square">Square</option>
           </select>
 
+          <select id="select-status" title="Filter by file status">
+            <option value="all">All Statuses</option>
+            <option value="synced">Synced</option>
+            <option value="missing_any">Missing Any File</option>
+            <option value="missing_main">Missing Main</option>
+            <option value="missing_cache">Missing Cache</option>
+          </select>
+
           <select id="select-sort" title="Sort wallpapers">
             <option value="newest" selected>Newest Added</option>
             <option value="oldest">Oldest Added</option>
@@ -238,6 +246,7 @@
         <div class="preview-layout">
           <div class="preview-stage">
             <img id="lb-image" src="" alt="Full Wallpaper">
+            <div id="lb-missing" class="preview-missing hidden">⚠️ Neither main nor cache file exists on disk</div>
             <div id="lb-loader" class="preview-loader hidden">
               <div class="spinner"></div>
             </div>

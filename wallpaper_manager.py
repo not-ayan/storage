@@ -138,6 +138,8 @@ class WallpaperDataManager:
 
             missing_cache_count = 0
             missing_main_count = 0
+            missing_any_count = 0
+            synced_count = 0
 
             for item in self.index_data:
                 cat = item.get("category") or "Uncategorized"
@@ -150,12 +152,19 @@ class WallpaperDataManager:
                 orientation_counts[orient] = orientation_counts.get(orient, 0) + 1
 
                 cname = item.get("file_cache_name")
-                if not cname or cname not in self.disk_cache_files:
+                cache_exists = bool(cname and cname in self.disk_cache_files)
+                if not cache_exists:
                     missing_cache_count += 1
 
                 mname = item.get("file_main_name")
-                if not mname or mname not in self.disk_main_files:
+                main_exists = bool(mname and mname in self.disk_main_files)
+                if not main_exists:
                     missing_main_count += 1
+
+                if cache_exists and main_exists:
+                    synced_count += 1
+                else:
+                    missing_any_count += 1
 
             # Orphaned cache files (in cache on disk but not referenced by index)
             indexed_cache_names = {item.get("file_cache_name") for item in self.index_data if item.get("file_cache_name")}
@@ -173,6 +182,8 @@ class WallpaperDataManager:
                 "total_cache_formatted": format_bytes(total_cache_bytes),
                 "total_main_bytes": total_main_bytes,
                 "total_main_formatted": format_bytes(total_main_bytes),
+                "synced_count": synced_count,
+                "missing_any_count": missing_any_count,
                 "missing_cache_count": missing_cache_count,
                 "missing_main_count": missing_main_count,
                 "orphaned_cache_count": len(orphaned_cache),
@@ -210,6 +221,10 @@ class WallpaperDataManager:
 
                 # Status filter
                 if status == "synced" and not (cache_exists and main_exists):
+                    continue
+                elif status == "missing_any" and (cache_exists and main_exists):
+                    continue
+                elif status == "missing_both" and (cache_exists or main_exists):
                     continue
                 elif status == "missing_cache" and cache_exists:
                     continue

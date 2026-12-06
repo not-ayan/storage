@@ -172,7 +172,7 @@ def analyze_image_combined(image_path):
 
     try:
         # Set up the Gemini model
-        model = genai.GenerativeModel('gemini-3.1-flash-lite')
+        model = genai.GenerativeModel('gemini-3.5-flash-lite')
         
         # Create the combined prompt
         prompt = f"""
