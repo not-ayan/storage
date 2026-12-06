@@ -1,4 +1,5 @@
 import os
+import io
 import shutil
 from PIL import Image
 from PIL import ImageFile
@@ -72,6 +73,12 @@ genai.configure(api_key=GEMINI_API_KEYS[0].strip())
 BATCH_SIZE = 13
 BATCH_WAIT_TIME = 60  # seconds
 
+# Maximum allowed file size for main/ wallpapers (20 MB decimal = 20,000,000 bytes,
+# safely under both 20 MB and 20 MiB limits enforced by GitHub/jsDelivr)
+MAX_MAIN_SIZE_MB = 20
+MAX_MAIN_SIZE_BYTES = MAX_MAIN_SIZE_MB * 1000 * 1000
+MAX_CACHE_SIZE_BYTES = 1 * 1000 * 1000  # 1 MB safety cap for cache/*.webp thumbnails
+
 # Predefined categories
 CATEGORIES = [
     "#nature",
@@ -133,6 +140,156 @@ def mark_file_processed(original_name, new_name, process_type, analysis_data=Non
     conn.commit()
     conn.close()
 
+def _convert_to_rgb(img):
+    """Convert palette/alpha images to RGB for formats that do not support alpha."""
+    if img.mode in ('RGBA', 'LA', 'P'):
+        background = Image.new('RGB', img.size, (255, 255, 255))
+        if img.mode == 'P':
+            img = img.convert('RGBA')
+        background.paste(img, mask=img.split()[-1] if img.mode in ('RGBA', 'LA') else None)
+        return background
+    if img.mode != 'RGB':
+        return img.convert('RGB')
+    return img
+
+
+def _encode_image_buffer(img, target_format, **save_kwargs):
+    """Encode a PIL image to an in-memory BytesIO buffer."""
+    buf = io.BytesIO()
+    out_img = _convert_to_rgb(img) if target_format == "JPEG" else img
+    out_img.save(buf, format=target_format, **save_kwargs)
+    return buf
+
+
+def _write_buffer_safely(buf, target_path):
+    """Write buffer contents to target_path atomically via a temporary file."""
+    tmp_path = f"{target_path}.tmp"
+    with open(tmp_path, 'wb') as f:
+        f.write(buf.getvalue())
+    os.replace(tmp_path, target_path)
+
+
+def ensure_main_size_limit(file_path, max_size_bytes=MAX_MAIN_SIZE_BYTES, allow_format_change=True):
+    """Ensure a main/ image fits within max_size_bytes via compression and fallback.
+
+    Order of operations:
+    1. No-op if already <= max_size_bytes.
+    2. Same-format optimization at full resolution.
+    3. Progressive dimension scaling (90% -> 50%) in the original format.
+    4. Fallback: convert to high-quality WebP/JPEG at full resolution, then scale
+       down further if still over the limit.
+
+    Returns the final path on disk (which may have a new extension if format fallback ran).
+    """
+    if not file_path or not os.path.exists(file_path):
+        return file_path
+
+    orig_bytes = os.path.getsize(file_path)
+    if orig_bytes <= max_size_bytes:
+        return file_path
+
+    filename = os.path.basename(file_path)
+    orig_mb = orig_bytes / (1000 * 1000)
+    limit_mb = max_size_bytes / (1000 * 1000)
+    print(f"Size check: {filename} is {orig_mb:.2f}MB (limit {limit_mb:.2f}MB), compressing...")
+
+    try:
+        with Image.open(file_path) as img:
+            ext = os.path.splitext(file_path)[1].lower()
+            orig_format = (img.format or ext.lstrip('.') or "PNG").upper()
+            if orig_format == "JPG":
+                orig_format = "JPEG"
+
+            def _same_format_attempts(pil_img):
+                if orig_format == "PNG":
+                    return [("PNG", {"optimize": True, "compress_level": 9})]
+                if orig_format == "JPEG":
+                    return [("JPEG", {"optimize": True, "quality": q}) for q in (92, 85, 75)]
+                if orig_format == "WEBP":
+                    return [("WEBP", {"quality": q, "method": 6}) for q in (92, 85, 75)]
+                return [(orig_format, {"optimize": True})]
+
+            # Stage 1: Same-format compression without resizing
+            for fmt, kwargs in _same_format_attempts(img):
+                buf = _encode_image_buffer(img, fmt, **kwargs)
+                if buf.tell() <= max_size_bytes:
+                    _write_buffer_safely(buf, file_path)
+                    print(f"Compressed {filename} to {os.path.getsize(file_path) / (1000 * 1000):.2f}MB ({fmt})")
+                    return file_path
+
+            # Stage 2: Progressive dimension scaling in original format (90% -> 50%)
+            for scale in (0.9, 0.8, 0.7, 0.6, 0.5):
+                new_w = max(1, int(img.width * scale))
+                new_h = max(1, int(img.height * scale))
+                resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                for fmt, kwargs in _same_format_attempts(resized):
+                    buf = _encode_image_buffer(resized, fmt, **kwargs)
+                    if buf.tell() <= max_size_bytes:
+                        _write_buffer_safely(buf, file_path)
+                        print(f"Resized & compressed {filename} ({int(scale * 100)}%) to {os.path.getsize(file_path) / (1000 * 1000):.2f}MB")
+                        return file_path
+
+            # Stage 3 (Fallback 1): Convert to high-quality WebP or JPEG at full resolution
+            base_no_ext = os.path.splitext(file_path)[0]
+            if allow_format_change:
+                fallback_candidates = [
+                    ("WEBP", ".webp", {"quality": q, "method": 6}) for q in (90, 80, 70)
+                ] + [
+                    ("JPEG", ".jpg", {"optimize": True, "quality": q}) for q in (90, 80, 70)
+                ]
+                for fmt, new_ext, kwargs in fallback_candidates:
+                    buf = _encode_image_buffer(img, fmt, **kwargs)
+                    if buf.tell() <= max_size_bytes:
+                        target_path = file_path if ext == new_ext else f"{base_no_ext}{new_ext}"
+                        _write_buffer_safely(buf, target_path)
+                        if target_path != file_path and os.path.exists(file_path):
+                            os.remove(file_path)
+                        print(f"Fallback format conversion {filename} -> {os.path.basename(target_path)} ({os.path.getsize(target_path) / (1000 * 1000):.2f}MB)")
+                        return target_path
+
+            # Stage 4 (Fallback 2): Aggressive scale + WebP (or original format) quality reduction
+            fallback_fmt = "WEBP" if allow_format_change or orig_format == "WEBP" else orig_format
+            fallback_ext = ".webp" if fallback_fmt == "WEBP" else ext
+            for scale in (0.8, 0.6, 0.4, 0.25, 0.15, 0.1):
+                new_w = max(1, int(img.width * scale))
+                new_h = max(1, int(img.height * scale))
+                resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                for q in (65, 50, 35):
+                    kwargs = {"quality": q, "method": 6} if fallback_fmt == "WEBP" else (
+                        {"optimize": True, "quality": q} if fallback_fmt == "JPEG" else {"optimize": True, "compress_level": 9}
+                    )
+                    buf = _encode_image_buffer(resized, fallback_fmt, **kwargs)
+                    if buf.tell() <= max_size_bytes:
+                        target_path = file_path if ext == fallback_ext else f"{base_no_ext}{fallback_ext}"
+                        _write_buffer_safely(buf, target_path)
+                        if target_path != file_path and os.path.exists(file_path):
+                            os.remove(file_path)
+                        print(f"Fallback scaled {filename} -> {os.path.basename(target_path)} ({int(scale * 100)}%, q={q}, {os.path.getsize(target_path) / (1000 * 1000):.2f}MB)")
+                        return target_path
+
+            print(f"Warning: could not compress {filename} below {limit_mb:.2f}MB")
+    except Exception as e:
+        print(f"Error enforcing size limit on {filename}: {e}")
+
+    return file_path
+
+
+def enforce_main_directory_size_limit(target_dir=main_dir, max_size_bytes=MAX_MAIN_SIZE_BYTES):
+    """Scan main_dir and compress any images exceeding max_size_bytes."""
+    if not os.path.exists(target_dir):
+        return 0
+    fixed = 0
+    valid_exts = ('.png', '.jpg', '.jpeg', '.webp', '.bmp')
+    for fname in sorted(os.listdir(target_dir)):
+        if not fname.lower().endswith(valid_exts):
+            continue
+        fpath = os.path.join(target_dir, fname)
+        if os.path.isfile(fpath) and os.path.getsize(fpath) > max_size_bytes:
+            ensure_main_size_limit(fpath, max_size_bytes=max_size_bytes)
+            fixed += 1
+    return fixed
+
+
 def prepare_image_for_gemini(image_path):
     """Prepare image for Gemini API by resizing and converting to RGB."""
     try:
@@ -142,19 +299,10 @@ def prepare_image_for_gemini(image_path):
             if img.width > max_size or img.height > max_size:
                 img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
             
-            # Convert RGBA to RGB if necessary (for JPEG compatibility)
-            if img.mode in ('RGBA', 'LA', 'P'):
-                # Create a white background
-                background = Image.new('RGB', img.size, (255, 255, 255))
-                if img.mode == 'P':
-                    img = img.convert('RGBA')
-                background.paste(img, mask=img.split()[-1] if img.mode in ('RGBA', 'LA') else None)
-                img = background
-            elif img.mode != 'RGB':
-                img = img.convert('RGB')
+            img = _convert_to_rgb(img)
             
             # Convert to bytes
-            buffer = BytesIO()
+            buffer = io.BytesIO()
             img.save(buffer, format="JPEG")
             return buffer.getvalue()
     except Exception as e:
@@ -348,6 +496,13 @@ def compress_image(filename, rename_files=True):
                 print(f"Copied original: {filename} -> {new_filename} to {main_dir}")
             except Exception as e:
                 print(f"Error copying original file {filename}: {e}")
+
+        # Enforce max file size on main/ file (compresses & applies fallback if > 20 MB)
+        if os.path.exists(main_path):
+            final_main_path = ensure_main_size_limit(main_path)
+            if final_main_path != main_path:
+                main_path = final_main_path
+                new_filename = os.path.basename(final_main_path)
         
         # Get original file size in KB
         original_size = os.path.getsize(source_path) / 1024
@@ -380,6 +535,14 @@ def compress_image(filename, rename_files=True):
                         img.save(destination_path, "WEBP", quality=20, method=6)
                     else:  # For smaller files
                         img.save(destination_path, "WEBP", quality=30, method=6)
+
+                    # Fallback if cache thumbnail still exceeds 1 MB
+                    if os.path.exists(destination_path) and os.path.getsize(destination_path) > MAX_CACHE_SIZE_BYTES:
+                        ensure_main_size_limit(
+                            destination_path,
+                            max_size_bytes=MAX_CACHE_SIZE_BYTES,
+                            allow_format_change=False,
+                        )
                     
                     # Calculate compression ratio
                     new_size = os.path.getsize(destination_path) / 1024
@@ -427,6 +590,9 @@ def run_optimization(rename_files=True):
         # Use ThreadPoolExecutor for faster processing without renaming
         with ThreadPoolExecutor(max_workers=6) as executor:
             executor.map(lambda f: compress_image(f, rename_files=False), files_to_process)
+
+    # Sweep main_dir to ensure no existing or newly skipped file exceeds MAX_MAIN_SIZE_BYTES
+    enforce_main_directory_size_limit()
     
     print("Image compression and conversion completed.")
 
@@ -501,6 +667,7 @@ def is_newer_timestamp(timestamp1, timestamp2):
 def run_indexing():
     """Run the image indexing process with rate limiting and continuous file updates."""
     print("\nStarting image indexing...")
+    enforce_main_directory_size_limit()
     
     # Load existing index.json if it exists
     existing_entries = {}
@@ -547,8 +714,13 @@ def run_indexing():
         if cache_file or main_file:  # Only include if at least one exists
             # Check if this file already exists in the index
             if base_name in existing_entries:
-                # Entry already exists - keep it as-is, don't process or update it
-                result.append(existing_entries[base_name])
+                entry = existing_entries[base_name]
+                # Keep file_main_name / file_cache_name synced if compression fallback changed extension
+                if main_file and entry.get("file_main_name") != main_file:
+                    entry["file_main_name"] = main_file
+                if cache_file and entry.get("file_cache_name") != cache_file:
+                    entry["file_cache_name"] = cache_file
+                result.append(entry)
             else:
                 # Create a new entry (only process files NOT already in the index)
                 entry = {
